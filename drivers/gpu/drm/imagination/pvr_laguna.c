@@ -3142,6 +3142,8 @@ static int pvr_laguna_parse_fw_carveout(struct device *dev,
  * before powering on the core, then restore the starting OPP. At the
  * minimum OPP use the next higher rate, still capped at 300 MHz.
  * Serialize both changes with devfreq targets and respect cooling limits.
+ * Priming is optional, but the starting rate must be restored before
+ * powering on the core.
  */
 static int pvr_laguna_prime_clock(struct devfreq *df, struct clk *clk)
 {
@@ -3158,22 +3160,20 @@ static int pvr_laguna_prime_clock(struct devfreq *df, struct clk *clk)
 
 	opp = dev_pm_opp_find_freq_exact(dev, start, true);
 	if (IS_ERR(opp))
-		return PTR_ERR(opp);
+		goto warn_opp;
 	dev_pm_opp_put(opp);
 
 	step = min(start - 1, 300000000UL);
 	opp = dev_pm_opp_find_freq_floor(dev, &step);
-	if (!IS_ERR(opp)) {
-		dev_pm_opp_put(opp);
-	} else if (PTR_ERR(opp) == -ERANGE) {
+	if (opp == ERR_PTR(-ERANGE)) {
 		step = start + 1;
 		opp = dev_pm_opp_find_freq_ceil(dev, &step);
-		if (IS_ERR(opp))
-			return PTR_ERR(opp) == -ERANGE ? 0 : PTR_ERR(opp);
-		dev_pm_opp_put(opp);
-	} else {
-		return PTR_ERR(opp);
+		if (opp == ERR_PTR(-ERANGE))
+			return 0;
 	}
+	if (IS_ERR(opp))
+		goto warn_opp;
+	dev_pm_opp_put(opp);
 
 	if (step < low || step > high || step > 300000000UL)
 		return 0;
@@ -3185,7 +3185,19 @@ static int pvr_laguna_prime_clock(struct devfreq *df, struct clk *clk)
 	if (!restore && clk_get_rate(clk) != start)
 		restore = -EIO;
 
-	return restore ?: err;
+	if (restore)
+		return restore;
+
+	if (err)
+		dev_warn_ratelimited(dev, "Failed to prime GPU clock at %lu Hz: %d\n",
+				     step, err);
+
+	return 0;
+
+warn_opp:
+	dev_warn_ratelimited(dev, "Skipping GPU clock priming from %lu Hz: OPP lookup failed: %pe\n",
+			     start, opp);
+	return 0;
 }
 
 static int pvr_laguna_devfreq_target(struct device *dev, unsigned long *freq,
